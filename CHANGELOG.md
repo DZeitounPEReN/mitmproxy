@@ -7,6 +7,9 @@
 
 ## Unreleased: mitmproxy next
 
+- Add SOCKS5 UDP support: mitmproxy now handles the `UDP ASSOCIATE` command and relays
+  UDP datagrams, capturing them as regular UDP flows.
+  ([#8275](https://github.com/mitmproxy/mitmproxy/pull/8275), @pedro-cs-ribeiro)
 
 ## 15 December 2026: mitmproxy 12.3.2
 
