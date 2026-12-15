@@ -444,6 +444,11 @@ For UDP associations, mitmproxy listens for relayed datagrams on the SOCKS5 cont
 forwards them to their destination, and records each as a regular UDP flow.
 Datagram reassembly using the `FRAG` field is not supported.
 
+Mitmproxy also accepts HEV's proprietary `FWD UDP` SOCKS5 command (`0x05`).
+It relays UDP datagrams over the SOCKS5 TCP connection using HEV's
+`DATLEN`/`HDRLEN` framing, and records them as regular UDP flows.
+This is distinct from the standard `UDP ASSOCIATE` command.
+
 {{% note %}}
 
 The UDP relay forwards datagrams using the SOCKS5 header without confirming prior source

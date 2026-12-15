@@ -108,6 +108,7 @@ SOCKS5_METHOD_NO_ACCEPTABLE_METHODS = 0xFF
 SOCKS5_CMD_CONNECT = 0x01
 SOCKS5_CMD_BIND = 0x02
 SOCKS5_CMD_UDP_ASSOCIATE = 0x03
+SOCKS5_CMD_FWD_UDP = 0x05  # HEV extension: UDP datagrams over the TCP connection
 
 SOCKS5_ATYP_IPV4_ADDRESS = 0x01
 SOCKS5_ATYP_DOMAINNAME = 0x03
@@ -313,7 +314,9 @@ class Socks5Proxy(DestinationKnown):
             return
 
         cmd = self.buf[1]
-        supported_cmds = (SOCKS5_CMD_CONNECT, SOCKS5_CMD_UDP_ASSOCIATE)
+        supported_cmds = (
+            SOCKS5_CMD_CONNECT, SOCKS5_CMD_UDP_ASSOCIATE, SOCKS5_CMD_FWD_UDP
+        )
         if (
             self.buf[0] != SOCKS5_VERSION
             or self.buf[2] != 0x00
@@ -337,6 +340,9 @@ class Socks5Proxy(DestinationKnown):
 
         if cmd == SOCKS5_CMD_UDP_ASSOCIATE:
             yield from self.start_udp_associate()
+            return
+        if cmd == SOCKS5_CMD_FWD_UDP:
+            yield from self.start_udp_forward()
             return
 
         # CONNECT: We now have all we need, let's get going.
@@ -372,6 +378,25 @@ class Socks5Proxy(DestinationKnown):
         )
         self.buf = b""
         self.state = self.state_associated
+
+    def start_udp_forward(self) -> layer.CommandGenerator[None]:
+        """Switch this SOCKS5 TCP connection to HEV's framed UDP relay."""
+        assert self.context.client.sockname
+        host, port = self.context.client.sockname[:2]
+        yield commands.SendData(
+            self.context.client,
+            bytes([SOCKS5_VERSION, SOCKS5_REP_SUCCEEDED, 0x00])
+            + pack_socks5_address(host, port),
+        )
+
+        self.child_layer = Socks5UdpOverTcpProxy(self.context)
+        self._handle_event = self.child_layer.handle_event  # type: ignore[method-assign]
+        yield from self.child_layer.handle_event(events.Start())
+        if self.buf:
+            data, self.buf = self.buf, b""
+            yield from self.child_layer.handle_event(
+                events.DataReceived(self.context.client, data)
+            )
 
     def state_associated(self) -> layer.CommandGenerator[None]:
         # The control connection is idle while associated; datagrams flow over the relay.
@@ -444,7 +469,7 @@ class Socks5UdpProxy(layer.Layer):
             isinstance(event, events.DataReceived)
             and event.connection is self.context.client
         ):
-            yield from self.handle_datagram(event.data)
+            yield from self.handle_data(event.data)
         elif (
             isinstance(event, events.ConnectionClosed)
             and event.connection is self.context.client
@@ -458,6 +483,16 @@ class Socks5UdpProxy(layer.Layer):
             yield from self.event_to_child(self.connections[event.connection], event)
         else:
             raise AssertionError(f"Unexpected event: {event!r}")
+
+    def handle_data(self, data: bytes) -> layer.CommandGenerator[None]:
+        """Handle one SOCKS5 UDP ASSOCIATE datagram."""
+        yield from self.handle_datagram(data)
+
+    def pack_datagram(
+        self, stream: Socks5UdpStreamLayer, payload: bytes
+    ) -> bytes | None:
+        """Encapsulate a SOCKS5 UDP ASSOCIATE response."""
+        return stream.header + payload
 
     def handle_datagram(self, data: bytes) -> layer.CommandGenerator[None]:
         if len(data) < 4 or data[:2] != b"\x00\x00":
@@ -508,9 +543,9 @@ class Socks5UdpProxy(layer.Layer):
                 and command.connection is stream.client
             ):
                 if isinstance(command, commands.SendData):
-                    yield commands.SendData(
-                        self.context.client, stream.header + command.data
-                    )
+                    encoded = self.pack_datagram(stream, command.data)
+                    if encoded is not None:
+                        yield commands.SendData(self.context.client, encoded)
                 elif isinstance(command, commands.CloseConnection):
                     # there is no client close to forward, just forget this destination.
                     self.destinations.pop(stream.server.address, None)  # type: ignore
@@ -529,3 +564,62 @@ class Socks5UdpProxy(layer.Layer):
 
     def done(self, _) -> layer.CommandGenerator[None]:  # pragma: no cover
         yield from ()
+
+
+class Socks5UdpOverTcpProxy(Socks5UdpProxy):
+    """HEV's FWD UDP extension: framed UDP packets on the SOCKS5 TCP connection.
+
+    Frame: DATLEN(2, big-endian), HDRLEN(1), SOCKS5 address, DATA(DATLEN).
+    HDRLEN includes the initial three bytes and the SOCKS5 address.
+    """
+
+    def __init__(self, context: Context) -> None:
+        super().__init__(context)
+        self.buffer = b""
+        self.invalid = False
+
+    def handle_data(self, data: bytes) -> layer.CommandGenerator[None]:
+        if self.invalid:
+            return
+        self.buffer += data
+        while len(self.buffer) >= 3:
+            payload_length, header_length = struct.unpack("!HB", self.buffer[:3])
+            if header_length < 7:
+                yield from self.reject_frame("header too short")
+                return
+            if len(self.buffer) < header_length:
+                return
+            try:
+                parsed = parse_socks5_address(self.buffer, 3)
+            except Socks5Error as exc:
+                yield from self.reject_frame(exc.message)
+                return
+            if parsed is None or parsed[2] != header_length:
+                yield from self.reject_frame("invalid header length")
+                return
+
+            frame_length = header_length + payload_length
+            if len(self.buffer) < frame_length:
+                return
+
+            # Reuse the standard SOCKS5 UDP relay's destination/flow handling.
+            datagram = b"\x00\x00\x00" + self.buffer[3:frame_length]
+            self.buffer = self.buffer[frame_length:]
+            yield from self.handle_datagram(datagram)
+
+    def reject_frame(self, message: str) -> layer.CommandGenerator[None]:
+        self.invalid = True
+        self.buffer = b""
+        yield commands.Log(f"Invalid HEV UDP-over-TCP frame: {message}", logging.DEBUG)
+        # Keep handling ConnectionClosed: the parent relay must close UDP streams.
+        yield commands.CloseConnection(self.context.client)
+
+    def pack_datagram(
+        self, stream: Socks5UdpStreamLayer, payload: bytes
+    ) -> bytes | None:
+        """Encode a UDP response in HEV's DATLEN/HDRLEN framing."""
+        address = stream.header[3:]  # omit SOCKS5 UDP RSV(2) + FRAG(1)
+        header_length = 3 + len(address)
+        if len(payload) > 0xFFFF or header_length > 0xFF:
+            return None
+        return struct.pack("!HB", len(payload), header_length) + address + payload

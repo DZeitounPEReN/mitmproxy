@@ -757,3 +757,169 @@ def test_socks5_address_incomplete():
     assert modes.parse_socks5_address(b"\x01\x01\x02") is None  # IPv4 truncated
     with pytest.raises(modes.Socks5Error, match="Unknown address type: 9"):
         modes.parse_socks5_address(b"\x09")
+
+
+# HEV proprietary FWD UDP extension: DATLEN(2), HDRLEN(1), SOCKS5 address, DATA.
+# HDRLEN counts the three initial bytes and the SOCKS5 address; DATLEN counts DATA.
+HEV_UDP_FRAME = b"\x00\x04\x0a" + UDP_HEADER[3:] + b"ping"
+HEV_UDP_REQUEST = b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00"
+
+
+def test_socks5_hev_fwd_udp(tctx: Context):
+    """The FWD UDP handshake and one framed datagram produce a regular UDPFlow."""
+    flow = Placeholder(UDPFlow)
+    server = Placeholder(Server)
+    assert (
+        Playbook(modes.Socks5Proxy(tctx))
+        >> DataReceived(tctx.client, CLIENT_HELLO)
+        << SendData(tctx.client, SERVER_HELLO)
+        # The first TCP read can contain the request plus part of the UDP frame.
+        >> DataReceived(tctx.client, HEV_UDP_REQUEST + HEV_UDP_FRAME[:5])
+        << SendData(tctx.client, b"\x05\x00\x00\x01\x7f\x00\x00\x01\x1f\x90")
+        >> DataReceived(tctx.client, HEV_UDP_FRAME[5:])
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(layers.UDPLayer)
+        << udp.UdpStartHook(flow)
+        >> reply()
+        << OpenConnection(server)
+        >> reply(None)
+        << udp.UdpMessageHook(flow)
+        >> reply()
+        << SendData(server, b"ping")
+        >> DataReceived(server, b"pong")
+        << udp.UdpMessageHook(flow)
+        >> reply()
+        << SendData(tctx.client, HEV_UDP_FRAME[:10] + b"pong")
+        >> ConnectionClosed(tctx.client)
+        << CloseConnection(server)
+        << udp.UdpEndHook(flow)
+        >> reply()
+    )
+    assert server().address == ("1.2.3.4", 5)
+    assert [m.content for m in flow().messages] == [b"ping", b"pong"]
+
+
+def test_hev_udp_tcp_multiple_frames(tctx: Context):
+    """Two framed UDP packets received in one TCP chunk stay independent."""
+    flow = Placeholder(UDPFlow)
+    server = Placeholder(Server)
+    assert (
+        Playbook(modes.Socks5UdpOverTcpProxy(tctx))
+        >> DataReceived(tctx.client, HEV_UDP_FRAME + HEV_UDP_FRAME)
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(layers.UDPLayer)
+        << udp.UdpStartHook(flow)
+        >> reply()
+        << OpenConnection(server)
+        >> reply(None)
+        << udp.UdpMessageHook(flow)
+        >> reply()
+        << SendData(server, b"ping")
+        << udp.UdpMessageHook(flow)
+        >> reply()
+        << SendData(server, b"ping")
+    )
+    assert server().address == ("1.2.3.4", 5)
+    assert [m.content for m in flow().messages] == [b"ping", b"ping"]
+
+
+def test_hev_udp_tcp_split_headers_and_payloads(tctx: Context):
+    """Parsing is incremental even across the two-byte length prefix."""
+    relay = modes.Socks5UdpOverTcpProxy(tctx)
+    datagrams: list[bytes] = []
+
+    def capture_datagram(data: bytes):
+        datagrams.append(data)
+        yield from ()
+
+    relay.handle_datagram = capture_datagram  # type: ignore[method-assign]
+
+    for part in (
+        HEV_UDP_FRAME[:1],
+        HEV_UDP_FRAME[1:3],
+        HEV_UDP_FRAME[3:12],
+    ):
+        assert list(relay.handle_data(part)) == []
+    assert datagrams == []
+
+    assert list(relay.handle_data(HEV_UDP_FRAME[12:] + HEV_UDP_FRAME)) == []
+    assert datagrams == [UDP_HEADER + b"ping", UDP_HEADER + b"ping"]
+
+
+@pytest.mark.parametrize("host,port", [("1.2.3.4", 5), ("::1", 443), ("a", 53)])
+def test_hev_udp_tcp_address_types(tctx: Context, host: str, port: int):
+    """IPv4, IPv6 and short domains round-trip through HEV framing."""
+    address = modes.pack_socks5_address(host, port)
+    header_length = 3 + len(address)
+    frame = bytes([0, 4, header_length]) + address + b"ping"
+    relay = modes.Socks5UdpOverTcpProxy(tctx)
+    datagrams: list[bytes] = []
+
+    def capture_datagram(data: bytes):
+        datagrams.append(data)
+        yield from ()
+
+    relay.handle_datagram = capture_datagram  # type: ignore[method-assign]
+    assert list(relay.handle_data(frame)) == []
+    assert datagrams == [b"\x00\x00\x00" + address + b"ping"]
+
+    stream = modes.Socks5UdpStreamLayer(tctx.fork(), (host, port), b"\x00\x00\x00" + address)
+    assert relay.pack_datagram(stream, b"pong") == frame[:-4] + b"pong"
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"\x00\x04\x06",  # HDRLEN shorter than the minimum SOCKS5 header
+        b"\x00\x04\x0a\x07\x01\x02\x03\x04\x00\x05",  # unknown ATYP
+        b"\x00\x04\x09" + UDP_HEADER[3:] + b"ping",  # IPv4 HDRLEN mismatch
+        b"\x00\x04\x08\x03\x10a\x00\x05",  # incomplete domain address
+    ],
+)
+def test_hev_udp_tcp_invalid_frame(tctx: Context, frame: bytes):
+    """Reject corrupt length/address fields without sending anything upstream."""
+    assert (
+        Playbook(modes.Socks5UdpOverTcpProxy(tctx))
+        >> DataReceived(tctx.client, frame)
+        << CloseConnection(tctx.client)
+    )
+
+
+def test_hev_udp_tcp_invalid_frame_closes_destinations(tctx: Context):
+    """Invalid framing must not leak UDP destinations already opened."""
+    flow = Placeholder(UDPFlow)
+    server = Placeholder(Server)
+    assert (
+        Playbook(modes.Socks5UdpOverTcpProxy(tctx))
+        >> DataReceived(tctx.client, HEV_UDP_FRAME)
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(layers.UDPLayer)
+        << udp.UdpStartHook(flow)
+        >> reply()
+        << OpenConnection(server)
+        >> reply(None)
+        << udp.UdpMessageHook(flow)
+        >> reply()
+        << SendData(server, b"ping")
+        >> DataReceived(tctx.client, b"\x00\x01\x00")
+        << CloseConnection(tctx.client)
+        >> ConnectionClosed(tctx.client)
+        << CloseConnection(server)
+        << udp.UdpEndHook(flow)
+        >> reply()
+    )
+
+
+def test_hev_udp_tcp_too_large_reply(tctx: Context):
+    """HEV's DATLEN and HDRLEN must fit their wire fields."""
+    relay = modes.Socks5UdpOverTcpProxy(tctx)
+    stream = modes.Socks5UdpStreamLayer(
+        tctx.fork(), ("1.2.3.4", 5), UDP_HEADER
+    )
+    assert relay.pack_datagram(stream, b"x" * 65536) is None
+    # A full-length domain name fits SOCKS5 but not the one-byte HEV HDRLEN.
+    oversized_address = b"\x03\xff" + b"a" * 255 + b"\x00\x05"
+    oversized_stream = modes.Socks5UdpStreamLayer(
+        tctx.fork(), ("a", 5), b"\x00\x00\x00" + oversized_address
+    )
+    assert relay.pack_datagram(oversized_stream, b"x") is None
