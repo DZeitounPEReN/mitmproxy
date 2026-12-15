@@ -480,7 +480,13 @@ class Socks5UdpProxy(layer.Layer):
                 )
             self._handle_event = self.done  # type: ignore
         elif isinstance(event, events.ConnectionEvent):
-            yield from self.event_to_child(self.connections[event.connection], event)
+            stream = self.connections.get(event.connection)
+            if stream is None:
+                # A closed UDP destination may still have queued network events.
+                return
+            yield from self.event_to_child(stream, event)
+            if isinstance(event, events.ConnectionClosed):
+                self.connections.pop(event.connection, None)
         else:
             raise AssertionError(f"Unexpected event: {event!r}")
 
@@ -547,10 +553,24 @@ class Socks5UdpProxy(layer.Layer):
                     if encoded is not None:
                         yield commands.SendData(self.context.client, encoded)
                 elif isinstance(command, commands.CloseConnection):
-                    # there is no client close to forward, just forget this destination.
-                    self.destinations.pop(stream.server.address, None)  # type: ignore
+                    # The virtual client has closed, but the upstream socket may
+                    # still produce events. Keep its mapping until ConnectionClosed.
+                    address = stream.server.address
+                    if address is not None and self.destinations.get(address) is stream:
+                        self.destinations.pop(address)
                     self.connections.pop(stream.client, None)
-                    self.connections.pop(stream.server, None)
+                    # Closing the virtual client must also shut down any open
+                    # upstream connections owned by this destination.
+                    for upstream, owner in list(self.connections.items()):
+                        if (
+                            owner is stream
+                            and upstream.state != connection.ConnectionState.CLOSED
+                            and not (
+                                isinstance(event, events.ConnectionClosed)
+                                and upstream is event.connection
+                            )
+                        ):
+                            yield commands.CloseConnection(upstream)
                 else:
                     raise AssertionError(
                         f"Unexpected stream client command: {command!r}"

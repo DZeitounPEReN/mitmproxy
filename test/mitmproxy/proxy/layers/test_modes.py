@@ -923,3 +923,78 @@ def test_hev_udp_tcp_too_large_reply(tctx: Context):
         tctx.fork(), ("a", 5), b"\x00\x00\x00" + oversized_address
     )
     assert relay.pack_datagram(oversized_stream, b"x") is None
+
+
+@pytest.mark.parametrize(
+    "proxy_type", [modes.Socks5UdpProxy, modes.Socks5UdpOverTcpProxy]
+)
+@pytest.mark.parametrize("open_server", [False, True])
+def test_socks5_udp_late_server_events(tctx: Context, proxy_type, open_server):
+    """Keep routing upstream events until the socket actually closes."""
+    proxy = proxy_type(tctx)
+    address = ("1.2.3.4", 5)
+    stream = modes.Socks5UdpStreamLayer(tctx.fork(), address, UDP_HEADER)
+    proxy.destinations[address] = stream
+    proxy.connections[stream.client] = stream
+    proxy.connections[stream.server] = stream
+    stream.server.state = (
+        ConnectionState.OPEN if open_server else ConnectionState.CLOSED
+    )
+
+    def close_virtual_client(event):
+        yield CloseConnection(stream.client)
+
+    stream.handle_event = close_virtual_client  # type: ignore[method-assign]
+    commands = list(proxy.event_to_child(stream, DataReceived(stream.server, b"x")))
+    if open_server:
+        assert len(commands) == 1
+        assert isinstance(commands[0], CloseConnection)
+        assert commands[0].connection is stream.server
+    else:
+        assert commands == []
+    assert address not in proxy.destinations
+    assert stream.client not in proxy.connections
+    assert proxy.connections[stream.server] is stream
+
+    received = []
+
+    def record_event(event):
+        received.append(event)
+        yield from ()
+
+    stream.handle_event = record_event  # type: ignore[method-assign]
+    data_event = DataReceived(stream.server, b"late")
+    assert list(proxy._handle_event(data_event)) == []
+    assert received == [data_event]
+
+    closed_event = ConnectionClosed(stream.server)
+    assert list(proxy._handle_event(closed_event)) == []
+    assert received == [data_event, closed_event]
+    assert stream.server not in proxy.connections
+
+    # A queued event after the close must not crash the entire proxy.
+    assert list(proxy._handle_event(closed_event)) == []
+
+
+@pytest.mark.parametrize(
+    "proxy_type", [modes.Socks5UdpProxy, modes.Socks5UdpOverTcpProxy]
+)
+def test_socks5_udp_server_close_does_not_reclose_server(tctx: Context, proxy_type):
+    """Closing an upstream UDP connection must not request its closure again."""
+    proxy = proxy_type(tctx)
+    address = ("1.2.3.4", 5)
+    stream = modes.Socks5UdpStreamLayer(tctx.fork(), address, UDP_HEADER)
+    proxy.destinations[address] = stream
+    proxy.connections[stream.client] = stream
+    proxy.connections[stream.server] = stream
+
+    def close_virtual_client(event):
+        yield CloseConnection(stream.client)
+
+    stream.handle_event = close_virtual_client  # type: ignore[method-assign]
+    # The server may still have CAN_WRITE set when ConnectionClosed arrives.
+    stream.server.state = ConnectionState.CAN_WRITE
+    assert list(proxy._handle_event(ConnectionClosed(stream.server))) == []
+    assert address not in proxy.destinations
+    assert stream.client not in proxy.connections
+    assert stream.server not in proxy.connections
